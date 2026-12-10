@@ -222,7 +222,7 @@
 const UNDO_MS = 5000;
 const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 // muted presets that keep the default light text readable on the dark theme
-const ITEM_COLS = 'id,name,quantity_per_click,quantity_type_id,hidden,color,category_id,daily_limit,reassess_days,reassess_taps,countdown_since,interval_days,due_date,cycle_months,sort_order,ask_note';
+const ITEM_COLS = 'id,name,quantity_per_click,quantity_type_id,hidden,color,category_id,daily_limit,reassess_days,reassess_taps,countdown_since,interval_days,due_date,cycle_months,sort_order,ask_note,lead_days';
 const DAY_MS = 86400000;
 const NOTE_MAX = 500;
 const PRESET_COLORS = ['#2a1f3d', '#1f2f4a', '#1d3a3a', '#243a24', '#3d3520', '#45261f', '#3d1f2c', '#2e2e34'];
@@ -332,7 +332,9 @@ function isFixed(i) {
 }
 
 // a fixed deadline shows up in the due box this many days ahead, so it can still be met
+// (per-item lead_days wins; blank = auto: 30 for cycles of 3+ months, else 7)
 function leadDays(i) {
+  if (i.lead_days != null) return i.lead_days;
   return i.cycle_months >= 3 ? 30 : 7;
 }
 
@@ -648,6 +650,8 @@ function cardHtml(i) {
             <input type="date" class="e-due" value="${i.due_date ? escapeHtml(i.due_date) : ''}"></label>
           <label><span class="e-label">every (months)</span>
             <input type="text" class="e-cycle" inputmode="numeric" placeholder="none" value="${i.cycle_months != null ? i.cycle_months : ''}"></label>
+          <label><span class="e-label">show (days ahead)</span>
+            <input type="text" class="e-lead" inputmode="numeric" placeholder="auto" value="${i.lead_days != null ? i.lead_days : ''}"></label>
         </div>
         <label class="e-asknote-row"><input type="checkbox" class="e-asknote"${i.ask_note ? ' checked' : ''}> <span class="e-label">ask for an optional note on each tap</span></label>
         <div class="e-countdown">${countdownText(i)}</div>
@@ -854,6 +858,9 @@ async function saveItem(id, row) {
   if (dueRaw && !/^\d{4}-\d{2}-\d{2}$/.test(dueRaw)) { setEditMsg(row, 'invalid deadline date', 'err'); return; }
   if (cycleRaw && !(/^[1-9]\d{0,2}$/.test(cycleRaw) && Number(cycleRaw) <= 120)) { setEditMsg(row, 'months must be a whole number 1–120', 'err'); return; }
   if (!dueRaw !== !cycleRaw) { setEditMsg(row, 'a fixed deadline needs both the date and the months', 'err'); return; }
+  const leadRaw = row.querySelector('.e-lead').value.trim();
+  if (leadRaw && !(/^\d{1,3}$/.test(leadRaw) && Number(leadRaw) <= 365)) { setEditMsg(row, 'days ahead must be a whole number 0–365', 'err'); return; }
+  if (leadRaw && !dueRaw) { setEditMsg(row, 'days ahead only applies to a fixed deadline', 'err'); return; }
   if (dueRaw && intervalRaw) { setEditMsg(row, 'pick rolling days or a fixed deadline, not both', 'err'); return; }
   const body = {
     name,
@@ -865,6 +872,7 @@ async function saveItem(id, row) {
     interval_days: intervalRaw ? Number(intervalRaw) : null,
     due_date: dueRaw || null,
     cycle_months: cycleRaw ? Number(cycleRaw) : null,
+    lead_days: leadRaw ? Number(leadRaw) : null,
     ask_note: row.querySelector('.e-asknote').checked,
   };
   busy.add(id);
