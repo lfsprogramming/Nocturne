@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://*.supabase.co; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self' 'unsafe-inline';">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Writing — Nocturne</title>
+<link rel="stylesheet" href="style.css">
+<style>
+:root { --c0: #1a1a2a; --c1: #94702a; --c2: #2f9a78; }
+.mono { font-family: 'IBM Plex Mono', monospace; letter-spacing: 0.05em; }
+#summary { font-size: 13px; margin-bottom: 0.8rem; line-height: 1.7; }
+#legend { display: flex; flex-wrap: wrap; gap: 0.3rem 1rem; font-size: 11px; color: var(--text-dim); margin-bottom: 1rem; }
+#legend i { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 0.35rem; vertical-align: -1px; }
+#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(42px, 1fr)); gap: 4px; }
+.sq {
+  aspect-ratio: 1; border: 0; border-radius: 6px; padding: 0; cursor: pointer; color: #f4f1ea;
+  display: flex; align-items: center; justify-content: center;
+  font-family: 'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', serif; font-size: 22px; line-height: 1; white-space: nowrap; overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+.sq.done { background: var(--teal) !important; color: #06140f; }
+.sq.sel { outline: 2px solid var(--gold); outline-offset: 1px; }
+.pic { display: block; width: 62%; height: 62%; background: currentColor; -webkit-mask: center / contain no-repeat; mask: center / contain no-repeat; }
+#panel {
+  position: sticky; bottom: 0; margin-top: 1rem; background: var(--bg-card); border: 0.5px solid var(--border-hi);
+  padding: 0.8rem 1rem calc(0.8rem + env(safe-area-inset-bottom)); display: flex; flex-wrap: wrap; align-items: center; gap: 0.7rem 1rem; font-size: 13px;
+}
+#p-glyph { width: 58px; height: 58px; display: flex; align-items: center; justify-content: center; font-family: 'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', serif; font-size: 46px; line-height: 1; }
+#p-counts { flex: 1 1 130px; line-height: 1.7; }
+.btn { white-space: nowrap; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.06em; background: var(--bg-card); color: var(--gold); border: 0.5px solid var(--gold-dim); padding: 10px 14px; cursor: pointer; }
+.btn:disabled { opacity: 0.4; cursor: default; }
+#other { margin-top: 2rem; font-size: 13px; color: var(--text-dim); }
+#other form { display: flex; gap: 0.6rem; margin: 0.5rem 0; }
+#other input { flex: 1 1 100px; min-width: 0; max-width: 220px; background: var(--bg-card); border: 0.5px solid var(--border); color: var(--text); font-size: 18px; padding: 6px 9px; color-scheme: dark; }
+#msg { font-size: 12px; color: var(--text-dim); min-height: 1.7em; line-height: 1.7; }
+#msg.err { color: #d0645c; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<script src="nav.js"></script>
+<script src="auth.js"></script>
+<script src="writing/primitives.js?v=2"></script>
+
+<div class="page-wrap">
+  <div class="page-header">
+    <h1>Writing</h1>
+    <p class="byline">every primitive, twice on paper and twice on the pad — private, needs login</p>
+  </div>
+
+  <div id="wrap" hidden>
+    <div id="summary" class="mono"></div>
+    <div id="legend" class="mono">
+      <span>left half = paper, right half = pad</span>
+      <span><i style="background:var(--c0)"></i>0</span>
+      <span><i style="background:var(--c1)"></i>1</span>
+      <span><i style="background:var(--c2)"></i>2</span>
+      <span><i style="background:var(--teal)"></i>finished!</span>
+    </div>
+    <div id="grid"></div>
+    <div id="panel" hidden>
+      <div id="p-glyph"></div>
+      <div id="p-counts" class="mono"></div>
+      <button class="btn" id="add">+1 paper</button>
+      <button class="btn" id="undo" hidden>undo</button>
+    </div>
+    <div id="other" class="mono">
+      other kanji or words written on paper
+      <form id="o-form"><input id="o-input" maxlength="40" autocomplete="off" aria-label="kanji or word"><button class="btn">+1 paper</button></form>
+      <div id="o-list"></div>
+    </div>
+  </div>
+  <div id="msg" class="mono" role="status"></div>
+</div>
+
+<footer>nocturne &mdash; built slowly, in the dark</footer>
+
+<script>
+const GOAL = 2, PAGE = 1000;
+const el = id => document.getElementById(id);
+const prim = new Map(PRIMITIVES);                 // frame -> character ('' = image)
+let counts = new Map();                           // item -> { label, paper, pad }
+let sel = null, busy = false;
+let mine = [];                                    // paper rows added since the page opened: { id, item }
+
+function setMsg(t, kind) { el('msg').textContent = t; el('msg').className = 'mono' + (kind ? ' ' + kind : ''); }
+function get(item) { return counts.get(item) || { label: prim.get(item) || item, paper: 0, pad: 0 }; }
+function bump(item, label, medium, n) {
+  const c = get(item); if (label) c.label = label;
+  c[medium] = Math.max(0, c[medium] + n); counts.set(item, c);
+}
+function steps(item) { const c = get(item); return Math.min(c.paper, GOAL) + Math.min(c.pad, GOAL); }
+function shade(n) { return `var(--c${Math.min(n, GOAL)})`; }
+
+function putGlyph(box, frame) {
+  const ch = prim.get(frame);
+  if (ch) { box.textContent = ch; return; }
+  const i = document.createElement('span');
+  i.className = 'pic';
+  i.style.webkitMaskImage = i.style.maskImage = `url("writing/${frame}.png")`;
+  box.replaceChildren(i);
+}
+
+function paint(frame) {
+  const b = document.querySelector(`.sq[data-f="${frame}"]`), c = get(frame);
+  if (!b) return;
+  b.style.background = `linear-gradient(to right, ${shade(c.paper)} 50%, ${shade(c.pad)} 50%)`;
+  b.classList.toggle('done', steps(frame) === 2 * GOAL);
+  b.classList.toggle('sel', frame === sel);
+  b.setAttribute('aria-label', `${c.label}: paper ${c.paper}, pad ${c.pad}`);
+}
+
+function build() {
+  el('grid').replaceChildren(...PRIMITIVES.map(([f]) => {
+    const b = document.createElement('button');
+    b.className = 'sq'; b.type = 'button'; b.dataset.f = f;
+    putGlyph(b, f);
+    return b;
+  }));
+}
+
+function renderRest() {
+  let done = 0, total = 0;
+  for (const [f] of PRIMITIVES) { const s = steps(f); total += s; if (s === 2 * GOAL) done++; }
+  el('summary').textContent = `${done} of ${PRIMITIVES.length} finished · ${total} of ${PRIMITIVES.length * 2 * GOAL} writings`;
+  el('panel').hidden = !sel;
+  if (sel) {
+    const c = get(sel);
+    putGlyph(el('p-glyph'), sel);
+    el('p-counts').textContent = `paper ${c.paper}/${GOAL} · pad ${c.pad}/${GOAL}`;
+    el('undo').hidden = !mine.some(m => m.item === sel);
+  }
+  el('o-list').textContent = [...counts].filter(([i, c]) => !prim.has(i) && c.paper + c.pad > 0)
+    .map(([, c]) => `${c.label} ${c.paper + c.pad}×`).join('  ·  ');
+}
+function renderAll() { PRIMITIVES.forEach(([f]) => paint(f)); renderRest(); }
+
+function failed(e, what) {
+  if (e.code === 'auth') return needLogin('session expired.');
+  setMsg(`${what}: ${e.message}`, 'err');
+}
+
+async function addPaper(item, label) {
+  if (busy) return false;
+  busy = true; el('add').disabled = true;
+  try {
+    const rows = await NAuth.rest('clicker', 'writing_log?select=id', { method: 'POST', prefer: 'return=representation', body: { item, label, medium: 'paper', count: 1 } });
+    mine.push({ id: rows[0].id, item });
+    bump(item, label, 'paper', 1);
+    if (prim.has(item)) paint(item);
+    renderRest();
+    setMsg(prim.has(item) && steps(item) === 2 * GOAL ? 'finished! やったー！' : 'saved');
+    return true;
+  } catch (e) { failed(e, 'not saved'); return false; }
+  finally { busy = false; el('add').disabled = false; }
+}
+
+async function undo(item) {
+  const k = mine.map(m => m.item).lastIndexOf(item);
+  if (busy || k < 0) return;
+  busy = true;
+  try {
+    const rows = await NAuth.rest('clicker', 'writing_log?select=id&id=eq.' + mine[k].id, { method: 'DELETE', prefer: 'return=representation' });
+    if (!rows.length) throw new Error('entry not found');
+    mine.splice(k, 1); bump(item, null, 'paper', -1); paint(item); renderRest(); setMsg('undone');
+  } catch (e) { failed(e, 'could not undo'); }
+  finally { busy = false; }
+}
+
+async function loadCounts() {
+  const c = new Map();
+  for (let o = 0; ; o += PAGE) {
+    const rows = await NAuth.rest('clicker', `writing_log?select=item,label,medium,count&medium=neq.skip&order=id&limit=${PAGE}&offset=${o}`);
+    for (const r of rows) {
+      const x = c.get(r.item) || { label: r.label, paper: 0, pad: 0 };
+      x[r.medium] += r.count; c.set(r.item, x);
+    }
+    if (rows.length < PAGE) break;
+  }
+  counts = c;
+}
+
+function needLogin(why) {
+  el('wrap').hidden = true;
+  setMsg('');
+  const a = document.createElement('a'); a.href = 'clicker.html'; a.textContent = 'clicker page';
+  el('msg').append((why ? why + ' ' : '') + 'sign in on the ', a, ' first (same login), then come back here.');
+}
+
+el('grid').addEventListener('click', e => {
+  const b = e.target.closest('.sq'); if (!b) return;
+  const old = sel; sel = b.dataset.f === sel ? null : b.dataset.f;
+  if (old) paint(old);
+  if (sel) paint(sel);
+  setMsg(''); renderRest();
+});
+el('add').addEventListener('click', () => { if (sel) addPaper(sel, prim.get(sel) || get(sel).label); });
+el('undo').addEventListener('click', () => { if (sel) undo(sel); });
+el('o-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const t = el('o-input').value.trim(); if (!t) return;
+  const hit = PRIMITIVES.find(p => p[1] === t);   // typed a primitive: count it in the grid
+  if (await addPaper(hit ? hit[0] : t, t)) el('o-input').value = '';
+});
+// back from the board or another device: show fresh numbers
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState !== 'visible' || busy || el('wrap').hidden) return;
+  try { await loadCounts(); renderAll(); } catch (e) { failed(e, 'failed to refresh'); }
+});
+
+(async function init() {
+  if (!NAuth.hasSession()) return needLogin('');
+  try { await NAuth.getToken(); } catch (e) { return needLogin('session expired.'); }
+  setMsg('loading…');
+  try { await loadCounts(); } catch (e) { return failed(e, 'failed to load'); }
+  build(); renderAll(); el('wrap').hidden = false; setMsg('');
+})();
+</script>
+
+</body>
+</html>
