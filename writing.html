@@ -31,8 +31,10 @@
 .btn { white-space: nowrap; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.06em; background: var(--bg-card); color: var(--gold); border: 0.5px solid var(--gold-dim); padding: 10px 14px; cursor: pointer; }
 .btn:disabled { opacity: 0.4; cursor: default; }
 #other { margin-top: 2rem; font-size: 13px; color: var(--text-dim); }
-#other form { display: flex; gap: 0.6rem; margin: 0.5rem 0; }
-#other input { flex: 1 1 100px; min-width: 0; max-width: 220px; background: var(--bg-card); border: 0.5px solid var(--border); color: var(--text); font-size: 18px; padding: 6px 9px; color-scheme: dark; }
+#o-form { position: sticky; top: 0; z-index: 2; background: var(--bg); display: flex; gap: 0.6rem; padding: 0.6rem 0; }
+#o-form .btn { padding: 6px 12px; }
+#found { font-size: 12px; color: var(--text-dim); min-height: 1.7em; line-height: 1.7; margin-bottom: 0.4rem; }
+#o-input { flex: 1 1 100px; min-width: 0; background: var(--bg-card); border: 0.5px solid var(--border); color: var(--text); font-size: 18px; padding: 6px 9px; color-scheme: dark; }
 #msg { font-size: 12px; color: var(--text-dim); min-height: 1.7em; line-height: 1.7; }
 #msg.err { color: #d0645c; }
 [hidden] { display: none !important; }
@@ -59,6 +61,8 @@
       <span><i style="background:var(--c2)"></i>2</span>
       <span><i style="background:var(--teal)"></i>finished!</span>
     </div>
+    <form id="o-form"><input id="o-input" type="search" maxlength="40" autocomplete="off" autocapitalize="off" placeholder="search in English or Japanese" aria-label="search by English name or character, or type a Japanese word"><button class="btn" id="o-add" hidden>+1 paper</button></form>
+    <div id="found" class="mono" role="status"></div>
     <div id="grid"></div>
     <div id="panel" hidden>
       <div id="p-glyph"></div>
@@ -67,8 +71,7 @@
       <button class="btn" id="undo" hidden>undo</button>
     </div>
     <div id="other" class="mono">
-      other kanji or words written on paper
-      <form id="o-form"><input id="o-input" maxlength="40" autocomplete="off" aria-label="kanji or word"><button class="btn">+1 paper</button></form>
+      other kanji and words (type them in the search box to add one)
       <div id="o-list"></div>
     </div>
   </div>
@@ -82,6 +85,7 @@ const GOAL = 2, PAGE = 1000;
 const el = id => document.getElementById(id);
 const prim = new Map(PRIMITIVES);                 // frame -> character ('' = image)
 let counts = new Map();                           // item -> { label, paper, pad }
+let names = new Map();                            // frame -> [name, alternate], private, only used by the search
 let sel = null, busy = false;
 let mine = [];                                    // paper rows added since the page opened: { id, item }
 
@@ -182,6 +186,35 @@ async function loadCounts() {
   counts = c;
 }
 
+async function loadNames() {
+  const rows = await NAuth.rest('clicker', 'primitive_names?select=item,name,alternate');
+  names = new Map(rows.map(r => [r.item, [r.name, r.alternate].filter(Boolean)]));
+}
+
+const JAPANESE = /[\u2e80-\u2fdf\u3005-\u30ff\u3400-\u9fff\uf900-\ufaff]/;
+const isWord = t => JAPANESE.test(t) && !/[a-z]/i.test(t);
+
+// English: any name containing the text, names starting with it first. Japanese: the exact character.
+function matches(t) {
+  const q = t.toLowerCase();
+  if (isWord(t)) return PRIMITIVES.filter(([, c]) => c === t || c.replace('·', '') === t).map(p => p[0]);
+  return PRIMITIVES.map(p => p[0]).filter(f => (names.get(f) || []).some(n => n.toLowerCase().includes(q)));
+}
+
+function search() {
+  const t = el('o-input').value.trim(), hits = t ? matches(t) : null, old = sel;
+  for (const b of el('grid').children) b.hidden = !!hits && hits.length > 0 && !hits.includes(b.dataset.f);
+  el('o-add').hidden = !(t && !hits.length && isWord(t));
+  if (hits && hits.length === 1) sel = hits[0];
+  else if (hits && sel && !hits.includes(sel)) sel = null;
+  if (old && old !== sel) paint(old);
+  if (sel) paint(sel);
+  const label = f => (names.get(f) || [prim.get(f) || f]).join(' / ');
+  el('found').textContent = !t ? '' : hits.length ? hits.slice(0, 8).map(label).join(' · ') + (hits.length > 8 ? ` · +${hits.length - 8} more` : '')
+    : isWord(t) ? 'not a primitive: you can count it as a word' : names.size ? 'no match' : 'names not loaded, search by character';
+  renderRest();
+}
+
 function needLogin(why) {
   el('wrap').hidden = true;
   setMsg('');
@@ -200,10 +233,11 @@ el('add').addEventListener('click', () => { if (sel) addPaper(sel, prim.get(sel)
 el('undo').addEventListener('click', () => { if (sel) undo(sel); });
 el('o-form').addEventListener('submit', async e => {
   e.preventDefault();
-  const t = el('o-input').value.trim(); if (!t) return;
-  const hit = PRIMITIVES.find(p => p[1] === t);   // typed a primitive: count it in the grid
-  if (await addPaper(hit ? hit[0] : t, t)) el('o-input').value = '';
+  const t = el('o-input').value.trim();
+  if (!t || matches(t).length || !isWord(t)) return;   // Enter never counts a primitive; English is never saved
+  if (await addPaper(t, t)) { el('o-input').value = ''; search(); }
 });
+el('o-input').addEventListener('input', search);
 // back from the board or another device: show fresh numbers
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState !== 'visible' || busy || el('wrap').hidden) return;
@@ -216,6 +250,8 @@ document.addEventListener('visibilitychange', async () => {
   setMsg('loading…');
   try { await loadCounts(); } catch (e) { return failed(e, 'failed to load'); }
   build(); renderAll(); el('wrap').hidden = false; setMsg('');
+  try { await loadNames(); } catch (e) { setMsg('English search not available: ' + e.message, 'err'); }
+  if (el('o-input').value) search();
 })();
 </script>
 
