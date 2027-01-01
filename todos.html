@@ -91,6 +91,9 @@
   font-size: 11px;
   padding: 1px 4px;
 }
+.pri-rev { width: 5em; font-size: 16px; padding: 4px 6px; }   /* 16px: no zoom-in on iPhone */
+.row.looked { opacity: 0.5; }
+#review-foot { padding: 0.9rem 0; text-align: center; }
 .notes { font-size: 14px; color: var(--text-dim); font-style: italic; margin-top: 2px; }
 .badge { display: inline-block; margin-left: 0.4rem; padding: 0 6px; border: 0.5px solid var(--gold-dim); color: var(--gold); }
 .badge.over { border-color: #d0645c; color: #d0645c; }
@@ -199,6 +202,7 @@
     </div>
 
     <div id="list"></div>
+    <div id="review-foot" hidden><button class="btn" id="review-next">show more</button></div>
   </div>
 
 </div>
@@ -216,7 +220,17 @@ const busy = new Set();       // ids with a save in flight
 let editingPriority = null;   // id of the row whose priority is being edited inline, or null
 const expanded = new Set();   // ids of rows currently expanded (per-row, resets on reload)
 
+// Review mode ("least recently reviewed"): rows are open, and the list holds still until "show more".
+let reviewBatch = null;       // ids on screen, in order; null = work it out again
+const looked = new Set();     // ids handled since the batch was made
+const collapsed = new Set();  // review-mode rows the user folded up
+
 /* ---------- helpers ---------- */
+
+function reviewing() {
+  return document.querySelector('input[name="sort"]:checked').value === 'reviewed';
+}
+function resetBatch() { reviewBatch = null; looked.clear(); collapsed.clear(); }
 
 function escapeHtml(s) {
   const div = document.createElement('div');
@@ -286,6 +300,9 @@ function sortedVisible() {
   const mode = document.querySelector('input[name="sort"]:checked').value;
   const search = searchText();
 
+  const hold = mode === 'reviewed' && !search;
+  if (hold && reviewBatch) return reviewBatch.map(id => items.find(i => i.id === id)).filter(Boolean);
+
   let rows = items.filter(i => showClosed || i.status === 'open' || recent.has(i.id));
   if (cat) rows = rows.filter(i => String(i.category_id) === cat);
   if (search) rows = rows.filter(i =>
@@ -302,11 +319,12 @@ function sortedVisible() {
                    : num(a.priority_score, b.priority_score);
     if (primary) return primary;
     const secondary = mode === 'deadline' ? num(a.priority_score, b.priority_score)
-                     : mode === 'reviewed' ? num(a.priority_score, b.priority_score)
+                     : mode === 'reviewed' ? 0                      // oldest first, whatever the score
                      : num(dl(a), dl(b));
     return secondary || byCreated(a, b);
   });
   if (limit5 && !search) rows = rows.slice(0, 5);   // a search shows every match, not just the top 5
+  if (hold && rows.length) reviewBatch = rows.map(i => i.id);
   return rows;
 }
 
@@ -322,10 +340,13 @@ function searchText() {
 function rowHtml(i) {
   const closed = i.status !== 'open';
   const editingThis = editingPriority === i.id;
-  const isExp = expanded.has(i.id);
+  const rev = reviewing();
+  const isExp = rev ? !collapsed.has(i.id) : expanded.has(i.id);
   const pre = [i.category ? i.category.name : ''].filter(Boolean).map(escapeHtml).join(' · ');
-  const post = [i.deadline ? 'due ' + fmtDate(i.deadline) : '', reviewedText(i.reviewed_on)].filter(Boolean).map(escapeHtml).join(' · ');
-  const pri = editingThis
+  const post = [rev && i.created_at ? 'added ' + fmtDate(i.created_at.slice(0, 10)) : '', i.deadline ? 'due ' + fmtDate(i.deadline) : '', reviewedText(i.reviewed_on)].filter(Boolean).map(escapeHtml).join(' · ');
+  const pri = rev
+    ? `★ <input type="text" inputmode="decimal" class="pri-edit pri-rev" aria-label="score" value="${i.priority_score != null ? escapeHtml(String(Number(i.priority_score))) : ''}" placeholder="none">`
+    : editingThis
     ? `<input type="text" inputmode="decimal" id="pri-edit-input" class="pri-edit" value="${i.priority_score != null ? escapeHtml(String(Number(i.priority_score))) : ''}" placeholder="none">`
     : `<span class="pri" data-act="edit-priority">★ ${i.priority_score != null ? escapeHtml(String(Number(i.priority_score))) : '—'}</span>`;
   const badge = !closed && i.deadline ? deadlineBadge(i.deadline) : '';
@@ -342,7 +363,7 @@ function rowHtml(i) {
         </div>
       </div>` : '';
   return `
-  <div class="row${closed ? ' closed' : ''}${busy.has(i.id) ? ' busy' : ''}" data-id="${i.id}">
+  <div class="row${closed ? ' closed' : ''}${rev && !closed && looked.has(i.id) ? ' looked' : ''}${busy.has(i.id) ? ' busy' : ''}" data-id="${i.id}">
     <label class="tick"><input type="checkbox" data-act="done"${i.status === 'done' ? ' checked' : ''}>done</label>
     <div class="main">
       <div class="name-line">
@@ -356,6 +377,7 @@ function rowHtml(i) {
 function render() {
   const listEl = document.getElementById('list');
   const rows = sortedVisible();
+  updateFoot();
   if (!rows.length) {
     listEl.innerHTML = searchText()
       ? '<div id="empty">no to-dos match that search.</div>'
@@ -363,6 +385,19 @@ function render() {
     return;
   }
   listEl.innerHTML = rows.map(rowHtml).join('');
+}
+
+// In review mode redraw only the row that changed, so a score being typed in another row isn't lost.
+function refresh(id) {
+  const el = reviewing() && document.querySelector(`#list .row[data-id="${id}"]`);
+  const item = items.find(i => i.id === id);
+  if (!el || !item) { render(); return; }
+  el.outerHTML = rowHtml(item);
+  updateFoot();
+}
+
+function updateFoot() {
+  document.getElementById('review-foot').hidden = !(reviewing() && !searchText() && looked.size);
 }
 
 /* ---------- saving ---------- */
@@ -374,13 +409,14 @@ async function changeStatus(id, next) {
   const prev = item.status;
   busy.add(id);
   item.status = next;
+  looked.add(id);
   if (next !== 'open') {
     clearTimeout(recent.get(id));
-    recent.set(id, setTimeout(() => { recent.delete(id); render(); }, UNDO_MS));
+    recent.set(id, setTimeout(() => { recent.delete(id); refresh(id); }, UNDO_MS));
   } else {
     clearTimeout(recent.get(id)); recent.delete(id);
   }
-  render();
+  refresh(id);
   try {
     const rows = await NAuth.rest('todos', 'items?id=eq.' + encodeURIComponent(id),
       { method: 'PATCH', body: { status: next }, prefer: 'return=representation' });
@@ -389,12 +425,13 @@ async function changeStatus(id, next) {
     setStatus(next === 'open' ? '✓ reopened: ' + item.title : '✓ ' + next + ': ' + item.title, 'ok');
   } catch (e) {
     item.status = prev;
+    looked.delete(id);
     clearTimeout(recent.get(id)); recent.delete(id);
     if (e.code === 'auth') { showLogin('session expired — request a new link.', 'err'); }
     else setStatus('could not save "' + item.title + '": ' + e.message, 'err');
   }
   busy.delete(id);
-  render();
+  refresh(id);
 }
 
 /* ---------- marking reviewed ---------- */
@@ -406,7 +443,8 @@ async function markReviewed(id) {
   const now = new Date().toISOString();
   busy.add(id);
   item.reviewed_on = now;
-  render();
+  looked.add(id);
+  refresh(id);
   try {
     const rows = await NAuth.rest('todos', 'items?id=eq.' + encodeURIComponent(id),
       { method: 'PATCH', body: { reviewed_on: now }, prefer: 'return=representation' });
@@ -415,11 +453,12 @@ async function markReviewed(id) {
     setStatus('✓ marked reviewed: ' + item.title, 'ok');
   } catch (e) {
     item.reviewed_on = prev;
+    looked.delete(id);
     if (e.code === 'auth') { showLogin('session expired — request a new link.', 'err'); }
     else setStatus('could not mark reviewed "' + item.title + '": ' + e.message, 'err');
   }
   busy.delete(id);
-  render();
+  refresh(id);
 }
 
 /* ---------- editing priority inline ---------- */
@@ -432,9 +471,10 @@ function startEditPriority(id) {
   if (input) { input.focus(); input.select(); }
 }
 
-async function savePriority(id, raw) {
+// Setting a score counts as a review. confirm = Enter on an unchanged score ("still right").
+async function savePriority(id, raw, confirm) {
   const item = items.find(i => i.id === id);
-  if (!item) { editingPriority = null; render(); return; }
+  if (!item) { editingPriority = null; refresh(id); return; }
   const text = raw.trim();
   if (text && !/^\d{1,3}(\.\d+)?$/.test(text)) {
     setStatus('priority must be a number like 2.5, or blank to clear', 'err');
@@ -443,26 +483,32 @@ async function savePriority(id, raw) {
   const next = text ? Number(text) : null;
   if (next === (item.priority_score != null ? Number(item.priority_score) : null)) {
     editingPriority = null;
-    render();
+    if (confirm) markReviewed(id); else if (!reviewing()) render();
     return;
   }
+  const prevReviewed = item.reviewed_on;
+  const now = new Date().toISOString();
   const prev = item.priority_score;
   busy.add(id);
   item.priority_score = next;
+  item.reviewed_on = now;
+  looked.add(id);
   editingPriority = null;
-  render();
+  refresh(id);
   try {
     const rows = await NAuth.rest('todos', 'items?id=eq.' + encodeURIComponent(id),
-      { method: 'PATCH', body: { priority_score: next }, prefer: 'return=representation' });
+      { method: 'PATCH', body: { priority_score: next, reviewed_on: now }, prefer: 'return=representation' });
     if (!Array.isArray(rows) || rows.length !== 1) throw new Error('not saved (no permission?)');
-    setStatus('✓ priority updated: ' + item.title, 'ok');
+    setStatus('✓ scored + reviewed: ' + item.title, 'ok');
   } catch (e) {
     item.priority_score = prev;
+    item.reviewed_on = prevReviewed;
+    looked.delete(id);
     if (e.code === 'auth') { showLogin('session expired — request a new link.', 'err'); }
     else setStatus('could not save priority for "' + item.title + '": ' + e.message, 'err');
   }
   busy.delete(id);
-  render();
+  refresh(id);
 }
 
 /* ---------- adding items and categories ---------- */
@@ -636,7 +682,8 @@ listEl.addEventListener('change', e => {
 listEl.addEventListener('click', e => {
   if (e.target.dataset && e.target.dataset.act === 'toggle') {
     const id = Number(e.target.closest('.row').dataset.id);
-    if (expanded.has(id)) { expanded.delete(id); if (editingPriority === id) editingPriority = null; }
+    if (reviewing()) { if (collapsed.has(id)) collapsed.delete(id); else collapsed.add(id); }
+    else if (expanded.has(id)) { expanded.delete(id); if (editingPriority === id) editingPriority = null; }
     else expanded.add(id);
     render();
   }
@@ -651,13 +698,19 @@ listEl.addEventListener('click', e => {
   }
 });
 listEl.addEventListener('blur', e => {
-  if (e.target.id === 'pri-edit-input') {
-    savePriority(Number(e.target.closest('.row').dataset.id), e.target.value);
-  }
+  if (!e.target.classList || !e.target.classList.contains('pri-edit')) return;
+  const row = e.target.closest('.row');
+  if (!row) return;
+  const id = Number(row.dataset.id), value = e.target.value, confirm = e.target.dataset.enter === '1';
+  delete e.target.dataset.enter;
+  // Short wait, so a tap on a button in the same row lands before the row is redrawn.
+  if (reviewing() && !confirm) setTimeout(() => savePriority(id, value, false), 200);
+  else savePriority(id, value, confirm);
 }, true);
 listEl.addEventListener('keydown', e => {
-  if (e.target.id !== 'pri-edit-input') return;
-  if (e.key === 'Enter') { e.target.blur(); }
+  if (!e.target.classList.contains('pri-edit')) return;
+  if (e.key === 'Enter') { e.target.dataset.enter = '1'; e.target.blur(); }
+  else if (e.key === 'Escape' && reviewing()) { e.target.value = e.target.defaultValue; e.target.blur(); }
   else if (e.key === 'Escape') { editingPriority = null; render(); }
 });
 
@@ -682,14 +735,18 @@ document.getElementById('f-category').addEventListener('change', e => {
 });
 
 document.getElementById('search-box').addEventListener('input', render);
-document.getElementById('cat-select').addEventListener('change', render);
-document.getElementById('show-closed').addEventListener('change', render);
+document.getElementById('cat-select').addEventListener('change', () => { resetBatch(); render(); });
+document.getElementById('show-closed').addEventListener('change', () => { resetBatch(); render(); });
+document.getElementById('review-next').addEventListener('click', () => { resetBatch(); render(); });
 document.getElementById('limit5').addEventListener('change', e => {
   setPref('limit5', e.target.checked ? '1' : '0');
+  resetBatch();
   render();
 });
 document.querySelectorAll('input[name="sort"]').forEach(el => el.addEventListener('change', () => {
   setPref('sort', el.value);
+  editingPriority = null;
+  resetBatch();
   render();
 }));
 
